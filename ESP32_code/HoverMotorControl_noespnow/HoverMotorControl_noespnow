@@ -1,1 +1,304 @@
+/*
+ * HoverMotorControl_noespnow — Arduino Nano serial bench test
+ *
+ * Serial Monitor: 115200, line ending Newline. One command, then Enter.
+ *
+ *   Testing...
+ * 
+ *   ping
+ *   {"left":0.25,"right":0.25}
+ *   {"left":-0.2,"right":-0.2}
+ *   {"lin":0.2,"ang":0}
+ *   {"lin":0,"ang":0.15}
+ *   {"stop":1}
+ *
+ * left/right and lin/ang are -1.0 .. 1.0  (start small, wheels off the ground)
+ *
+ *
+ * Nano pins (cannot use D0/D1 — USB serial; D5/D6 would break millis PWM):
+ *   LEFT  SPEED=D9  DIR=D4  STOP=D7  S=D2
+ *   RIGHT SPEED=D10 DIR=D8  STOP=D12 S=D3
+ */
+
+static const int PIN_LEFT_SPEED_PWM = 9;   // Timer1 OC1A
+static const int PIN_LEFT_DIR       = 4;
+static const int PIN_LEFT_STOP      = 7;
+static const int PIN_LEFT_S         = 2;   // INT0
+
+static const int PIN_RIGHT_SPEED_PWM = 10;  // Timer1 OC1B
+static const int PIN_RIGHT_DIR       = 8;
+static const int PIN_RIGHT_STOP      = 12;
+static const int PIN_RIGHT_S         = 3;   // INT1
+
+static const bool LEFT_INVERT  = false;
+static const bool RIGHT_INVERT = true;
+
+static const int PWM_MAX = 200;  // cap for now; raise toward 255 after it behaves
+static const float DEADBAND = 0.04f;
+static const unsigned long COMMAND_TIMEOUT_MS = 0;  // holds last command until something changes it
+static const unsigned long DIR_SETTLE_MS = 80;
+
+static const float ACCEL_PER_SEC = 0.55f;
+static const float DECEL_PER_SEC = 0.70f;
+
+volatile unsigned long leftPulses = 0;
+volatile unsigned long rightPulses = 0;
+
+unsigned long lastCmdMs = 0;
+unsigned long lastRampMs = 0;
+unsigned long lastHzMs = 0;
+unsigned long lastLeftPulses = 0;
+unsigned long lastRightPulses = 0;
+
+float targetLeft = 0.0f;
+float targetRight = 0.0f;
+float actualLeft = 0.0f;
+float actualRight = 0.0f;
+
+unsigned long leftZeroSinceMs = 0;
+unsigned long rightZeroSinceMs = 0;
+
+static const int LINE_MAX = 220;
+char lineBuf[LINE_MAX];
+int lineLen = 0;
+
+void leftSpeedIsr() { leftPulses++; }
+void rightSpeedIsr() { rightPulses++; }
+
+float clampf(float v, float lo, float hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+.
+// Never drive HIGH
+void odGround(int pin) {
+  digitalWrite(pin, LOW);
+  pinMode(pin, OUTPUT);
+}
+
+void odRelease(int pin) {
+  pinMode(pin, INPUT);
+}
+
+bool jsonNumber(const char *json, const char *key, float *out) {
+  const char *p = strstr(json, key);
+  if (!p) return false;
+  p = strchr(p, ':');
+  if (!p) return false;
+  p++;
+  while (*p == ' ' || *p == '\"') p++;
+  char *end = NULL;
+  float v = strtod(p, &end);
+  if (end == p) return false;
+  *out = v;
+  return true;
+}
+
+bool jsonHas(const char *json, const char *key) {
+  return strstr(json, key) != NULL;
+}
+
+// Timer1 phase-correct 8-bit, prescaler 8 → ~3922 Hz on D9/D10 
+void setupSpeedPwm() {
+  pinMode(PIN_LEFT_SPEED_PWM, OUTPUT);
+  pinMode(PIN_RIGHT_SPEED_PWM, OUTPUT);
+  digitalWrite(PIN_LEFT_SPEED_PWM, LOW);
+  digitalWrite(PIN_RIGHT_SPEED_PWM, LOW);
+  TCCR1A = _BV(WGM10);
+  TCCR1B = _BV(CS11);
+  analogWrite(PIN_LEFT_SPEED_PWM, 0);
+  analogWrite(PIN_RIGHT_SPEED_PWM, 0);
+}
+
+void applyWheel(bool invert, int pinDir, int pinStop, int pinPwm,
+                float cmd, unsigned long *zeroSinceMs) {
+  float c = invert ? -cmd : cmd;
+  unsigned long now = millis();
+
+  if (fabs(c) < DEADBAND) {
+    analogWrite(pinPwm, 0);
+    if (*zeroSinceMs == 0) *zeroSinceMs = now;
+    if ((now - *zeroSinceMs) >= DIR_SETTLE_MS) {
+      odGround(pinStop);
+    }
+    return;
+  }
+
+  *zeroSinceMs = 0;
+  if (c >= 0.0f) odRelease(pinDir);
+  else odGround(pinDir);
+
+  odRelease(pinStop);
+
+  int duty = (int)(fabs(c) * (float)PWM_MAX);
+  if (duty > PWM_MAX) duty = PWM_MAX;
+  analogWrite(pinPwm, duty);
+}
+
+float slewToward(float actual, float target, float dt) {
+  float goal = target;
+  if ((actual * target) < 0.0f && fabs(actual) > DEADBAND) {
+    goal = 0.0f;
+  }
+  bool slowing = fabs(goal) < fabs(actual);
+  float maxStep = (slowing ? DECEL_PER_SEC : ACCEL_PER_SEC) * dt;
+  float err = goal - actual;
+  if (err > maxStep) err = maxStep;
+  if (err < -maxStep) err = -maxStep;
+  return actual + err;
+}
+
+void writeMotors() {
+  applyWheel(LEFT_INVERT, PIN_LEFT_DIR, PIN_LEFT_STOP, PIN_LEFT_SPEED_PWM,
+             actualLeft, &leftZeroSinceMs);
+  applyWheel(RIGHT_INVERT, PIN_RIGHT_DIR, PIN_RIGHT_STOP, PIN_RIGHT_SPEED_PWM,
+             actualRight, &rightZeroSinceMs);
+}
+
+void setDriveTarget(float left, float right) {
+  targetLeft = clampf(left, -1.0f, 1.0f);
+  targetRight = clampf(right, -1.0f, 1.0f);
+}
+
+void requestStop() {
+  targetLeft = 0.0f;
+  targetRight = 0.0f;
+}
+
+void handleMessage(const char *json) {
+  if (jsonHas(json, "ping")) {
+    Serial.println(F("pong serial"));
+    lastCmdMs = millis();
+    return;
+  }
+
+  if (jsonHas(json, "\"stop\"") || strcmp(json, "stop") == 0) {
+    float s = 1;
+    jsonNumber(json, "\"stop\"", &s);
+    if (s >= 0.5f) {
+      requestStop();
+      lastCmdMs = millis();
+      Serial.println(F("stop (PWM 0 then STOP=GND coast)"));
+      return;
+    }
+  }
+
+  float left = 0, right = 0;
+  bool hasL = jsonNumber(json, "\"left\"", &left);
+  bool hasR = jsonNumber(json, "\"right\"", &right);
+
+  if (!hasL && !hasR) {
+    float lin = 0, ang = 0;
+    bool hasLin = jsonNumber(json, "\"lin\"", &lin);
+    bool hasAng = jsonNumber(json, "\"ang\"", &ang);
+    if (hasLin || hasAng) {
+      left = lin - ang;
+      right = lin + ang;
+      hasL = hasR = true;
+    }
+  }
+
+  if (hasL || hasR) {
+    setDriveTarget(left, right);
+    lastCmdMs = millis();
+    Serial.print(F("target L="));
+    Serial.print(left);
+    Serial.print(F(" R="));
+    Serial.println(right);
+  } else {
+    Serial.print(F("unknown cmd: "));
+    Serial.println(json);
+  }
+}
+
+void pollSerial() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (lineLen <= 0) continue;
+      lineBuf[lineLen] = '\0';
+      lineLen = 0;
+      handleMessage(lineBuf);
+      continue;
+    }
+    if (lineLen < LINE_MAX - 1) {
+      lineBuf[lineLen++] = c;
+    } else {
+      lineLen = 0;
+      Serial.println(F("line too long, ignored"));
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  odRelease(PIN_LEFT_DIR);
+  odRelease(PIN_RIGHT_DIR);
+  odGround(PIN_LEFT_STOP);
+  odGround(PIN_RIGHT_STOP);
+
+  setupSpeedPwm();
+  requestStop();
+  actualLeft = actualRight = 0.0f;
+  writeMotors();
+  lastRampMs = millis();
+  lastHzMs = millis();
+  lastCmdMs = millis();
+
+  pinMode(PIN_LEFT_S, INPUT);
+  pinMode(PIN_RIGHT_S, INPUT);
+  attachInterrupt(digitalPinToInterrupt(PIN_LEFT_S), leftSpeedIsr, RISING);
+  attachInterrupt(digitalPinToInterrupt(PIN_RIGHT_S), rightSpeedIsr, RISING);
+
+  Serial.println();
+  Serial.println(F("Nano serial  ZS-X11H SPEED/DIR/STOP/S"));
+  Serial.println(F("L: D9 D4 D7 D2   R: D10 D8 D12 D3"));
+  Serial.println(F("115200 Newline  examples:"));
+  Serial.println(F("  ping"));
+  Serial.println(F("  {\"left\":0.25,\"right\":0.25}"));
+  Serial.println(F("  {\"stop\":1}"));
+}
+
+void loop() {
+  pollSerial();
+
+  if (COMMAND_TIMEOUT_MS > 0 &&
+      (millis() - lastCmdMs) > COMMAND_TIMEOUT_MS) {
+    if (targetLeft != 0.0f || targetRight != 0.0f) {
+      requestStop();
+      Serial.println(F("timeout coast"));
+    }
+  }
+
+  unsigned long now = millis();
+  float dt = (now - lastRampMs) * 0.001f;
+  lastRampMs = now;
+  if (dt <= 0.0f) dt = 0.001f;
+  if (dt > 0.05f) dt = 0.05f;
+
+  actualLeft = slewToward(actualLeft, targetLeft, dt);
+  actualRight = slewToward(actualRight, targetRight, dt);
+  writeMotors();
+
+  if ((now - lastHzMs) >= 1000) {
+    unsigned long lp, rp;
+    noInterrupts();
+    lp = leftPulses;
+    rp = rightPulses;
+    interrupts();
+    float sec = (now - lastHzMs) * 0.001f;
+    float leftHz = (lp - lastLeftPulses) / sec;
+    float rightHz = (rp - lastRightPulses) / sec;
+    lastLeftPulses = lp;
+    lastRightPulses = rp;
+    lastHzMs = now;
+    Serial.print(F("S Hz L="));
+    Serial.print(leftHz, 1);
+    Serial.print(F(" R="));
+    Serial.println(rightHz, 1);
+  }
+}
 
