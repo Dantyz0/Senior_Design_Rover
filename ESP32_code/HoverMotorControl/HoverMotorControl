@@ -1,1 +1,281 @@
+/*
+ * HoverMotorControl — rover ESP32 (ESP-NOW devCode 2)
+ *
+ * Flash THIS on the rover, not the USB laptop bridge.
+ * Pair it with ESPNOW_sketch_forriley_dual on the bridge (channel 1, rover MAC).
+ *
+ * Each hoverboard driver (two motors = two of these):
+ *   PWM  -> speed (0..255 duty)
+ *   DIR  -> LOW = forward, HIGH = backward
+ *   BRAKE-> analog (we PWM it; 0 = released, 255 = full)
+ *   SPEED-> pulse input, one tick per some rotation (count only for now)
+ *
+ * Laptop / Serial Monitor on the BRIDGE (115200), examples:
+ *   ping 2
+ *   {"dev":2,"left":0.4,"right":0.4}
+ *   {"dev":2,"lin":0.3,"ang":0.1}
+ *   {"dev":2,"stop":1}
+ *   {"dev":2,"brake":200}
+ *   {"dev":2,"dump":1}
+ *
+ * left/right and lin/ang are -1.0 .. 1.0
+ * If no packet for COMMAND_TIMEOUT_MS, both motors stop.
+ */
+
+#include <esp_now.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+
+// -----------------------------------------------------------------------------
+// Pins — change these to match how the electrical guy wired the ESP32
+// ESP32: don't use 6-11 (flash). 34-39 are input-only (ok for SPEED).
+// -----------------------------------------------------------------------------
+static const int PIN_LEFT_PWM   = 18;
+static const int PIN_LEFT_DIR   = 19;
+static const int PIN_LEFT_BRAKE = 21;
+static const int PIN_LEFT_SPEED = 34;
+
+static const int PIN_RIGHT_PWM   = 23;
+static const int PIN_RIGHT_DIR   = 22;
+static const int PIN_RIGHT_BRAKE = 5;
+static const int PIN_RIGHT_SPEED = 35;
+
+static const int PIN_DUMP = 4;  // solenoid; ignore if not wired yet
+
+// One motor is usually mirrored on the chassis. Flip these if "forward" is wrong.
+static const bool LEFT_INVERT  = false;
+static const bool RIGHT_INVERT = true;
+
+static const int PWM_FREQ_HZ = 5000;
+static const int PWM_RES_BITS = 8;          // 0..255
+static const int PWM_MAX = 200;             // cap until you trust it; raise toward 255
+static const float DEADBAND = 0.05f;
+static const uint32_t COMMAND_TIMEOUT_MS = 400;
+
+static const uint32_t MAGIC = 0xA5A5A5A5;
+static const uint8_t DEV_ROVER = 2;
+
+// Same layout as the dual bridge. Do not pack.
+typedef struct struct_message {
+  uint32_t magic;
+  byte devCode;
+  float base;
+  float shoulder;
+  float elbow;
+  float hand;
+  byte cmd;
+  char message[210];
+} struct_message;
+
+struct_message rxMsg;
+volatile bool rxReady = false;
+
+volatile uint32_t leftPulses = 0;
+volatile uint32_t rightPulses = 0;
+
+uint32_t lastCmdMs = 0;
+bool motorsLive = false;
+
+int chLeftPwm = 0;
+int chRightPwm = 1;
+int chLeftBrake = 2;
+int chRightBrake = 3;
+
+void IRAM_ATTR leftSpeedIsr() { leftPulses++; }
+void IRAM_ATTR rightSpeedIsr() { rightPulses++; }
+
+float clampf(float v, float lo, float hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+// Pull a JSON number after "key":  — good enough, no ArduinoJson required.
+bool jsonNumber(const char *json, const char *key, float *out) {
+  const char *p = strstr(json, key);
+  if (!p) return false;
+  p = strchr(p, ':');
+  if (!p) return false;
+  p++;
+  while (*p == ' ' || *p == '\"') p++;
+  char *end = nullptr;
+  float v = strtof(p, &end);
+  if (end == p) return false;
+  *out = v;
+  return true;
+}
+
+bool jsonHas(const char *json, const char *key) {
+  return strstr(json, key) != nullptr;
+}
+
+void attachPwm(int channel, int pin) {
+  ledcSetup(channel, PWM_FREQ_HZ, PWM_RES_BITS);
+  ledcAttachPin(pin, channel);
+  ledcWrite(channel, 0);
+}
+
+void applyWheel(bool invert, int pinDir, int chPwm, int chBrake, float cmd, int brakeBoth) {
+  float c = invert ? -cmd : cmd;
+  if (fabsf(c) < DEADBAND) {
+    ledcWrite(chPwm, 0);
+    ledcWrite(chBrake, brakeBoth);
+    return;
+  }
+
+  bool reverse = (c < 0.0f);
+  digitalWrite(pinDir, reverse ? HIGH : LOW);  // HIGH = backward
+  int duty = (int)(fabsf(c) * (float)PWM_MAX);
+  if (duty > PWM_MAX) duty = PWM_MAX;
+  ledcWrite(chBrake, 0);
+  ledcWrite(chPwm, duty);
+}
+
+void haltMotors(int brakeDuty) {
+  ledcWrite(chLeftPwm, 0);
+  ledcWrite(chRightPwm, 0);
+  ledcWrite(chLeftBrake, brakeDuty);
+  ledcWrite(chRightBrake, brakeDuty);
+  motorsLive = false;
+}
+
+void driveSigned(float left, float right, int brakeDuty) {
+  left = clampf(left, -1.0f, 1.0f);
+  right = clampf(right, -1.0f, 1.0f);
+  applyWheel(LEFT_INVERT, PIN_LEFT_DIR, chLeftPwm, chLeftBrake, left, brakeDuty);
+  applyWheel(RIGHT_INVERT, PIN_RIGHT_DIR, chRightPwm, chRightBrake, right, brakeDuty);
+  motorsLive = (fabsf(left) >= DEADBAND) || (fabsf(right) >= DEADBAND);
+}
+
+void handleMessage(const char *json) {
+  if (jsonHas(json, "\"ping\"")) {
+    Serial.println("pong dev2");
+    lastCmdMs = millis();
+    return;
+  }
+
+  float dump = 0;
+  if (jsonNumber(json, "\"dump\"", &dump)) {
+    digitalWrite(PIN_DUMP, dump >= 0.5f ? HIGH : LOW);
+  }
+
+  int brakeDuty = 0;
+  float brake = 0;
+  if (jsonNumber(json, "\"brake\"", &brake)) {
+    if (brake <= 1.0f) brakeDuty = (int)(clampf(brake, 0.0f, 1.0f) * 255.0f);
+    else brakeDuty = (int)clampf(brake, 0.0f, 255.0f);
+  }
+
+  if (jsonHas(json, "\"stop\"")) {
+    float s = 1;
+    jsonNumber(json, "\"stop\"", &s);
+    if (s >= 0.5f) {
+      haltMotors(brakeDuty > 0 ? brakeDuty : 255);
+      lastCmdMs = millis();
+      Serial.println("stop");
+      return;
+    }
+  }
+
+  float left = 0, right = 0;
+  bool hasL = jsonNumber(json, "\"left\"", &left);
+  bool hasR = jsonNumber(json, "\"right\"", &right);
+
+  if (!hasL && !hasR) {
+    float lin = 0, ang = 0;
+    bool hasLin = jsonNumber(json, "\"lin\"", &lin);
+    bool hasAng = jsonNumber(json, "\"ang\"", &ang);
+    if (hasLin || hasAng) {
+      left = lin - ang;
+      right = lin + ang;
+      hasL = hasR = true;
+    }
+  }
+
+  if (hasL || hasR) {
+    driveSigned(left, right, brakeDuty);
+    lastCmdMs = millis();
+    Serial.print("drive L=");
+    Serial.print(left);
+    Serial.print(" R=");
+    Serial.println(right);
+  } else if (jsonNumber(json, "\"brake\"", &brake)) {
+    haltMotors(brakeDuty);
+    lastCmdMs = millis();
+  } else {
+    lastCmdMs = millis();  // dump/ping already counted
+  }
+}
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  (void)info;
+#else
+void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
+  (void)mac;
+#endif
+  if (len < (int)sizeof(struct_message)) return;
+  memcpy((void *)&rxMsg, data, sizeof(struct_message));
+  rxReady = true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  pinMode(PIN_LEFT_DIR, OUTPUT);
+  pinMode(PIN_RIGHT_DIR, OUTPUT);
+  pinMode(PIN_DUMP, OUTPUT);
+  digitalWrite(PIN_LEFT_DIR, LOW);
+  digitalWrite(PIN_RIGHT_DIR, LOW);
+  digitalWrite(PIN_DUMP, LOW);
+
+  attachPwm(chLeftPwm, PIN_LEFT_PWM);
+  attachPwm(chRightPwm, PIN_RIGHT_PWM);
+  attachPwm(chLeftBrake, PIN_LEFT_BRAKE);
+  attachPwm(chRightBrake, PIN_RIGHT_BRAKE);
+  haltMotors(0);
+
+  pinMode(PIN_LEFT_SPEED, INPUT_PULLUP);
+  pinMode(PIN_RIGHT_SPEED, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_LEFT_SPEED), leftSpeedIsr, RISING);
+  attachInterrupt(digitalPinToInterrupt(PIN_RIGHT_SPEED), rightSpeedIsr, RISING);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed");
+    return;
+  }
+  esp_now_register_recv_cb(onRecv);
+
+  Serial.println("HoverMotorControl ready  devCode=2  channel=1");
+  Serial.print("Paste this MAC into the bridge roverMacAddress: ");
+  Serial.println(WiFi.macAddress());
+}
+
+void loop() {
+  if (rxReady) {
+    rxReady = false;
+    struct_message m;
+    noInterrupts();
+    memcpy(&m, (const void *)&rxMsg, sizeof(m));
+    interrupts();
+
+    if (m.magic != MAGIC) return;
+    if (m.devCode != DEV_ROVER) return;
+
+    m.message[sizeof(m.message) - 1] = '\0';
+    handleMessage(m.message);
+  }
+
+  if (motorsLive && (millis() - lastCmdMs) > COMMAND_TIMEOUT_MS) {
+    haltMotors(255);
+    Serial.println("timeout halt");
+  }
+}
 
